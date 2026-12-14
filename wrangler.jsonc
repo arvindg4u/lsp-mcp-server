@@ -1,0 +1,32 @@
+{
+  // Worker that fronts the LSP-MCP Container over MCP Streamable HTTP.
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "lsp-mcp-server",
+  "main": "worker/src/index.ts",
+  "upload_source_maps": true,
+  "compatibility_date": "2026-12-14",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": { "enabled": true },
+  "vars": {
+    // Optional edge gate checked in the Worker. Set the real value with:
+    //   wrangler secret put MCP_AUTH_TOKEN
+    "MCP_AUTH_TOKEN": ""
+  },
+  "containers": [
+    {
+      "class_name": "LspContainer",
+      // Image for the bridge + language servers (see ./Dockerfile).
+      "image": "./Dockerfile",
+      // Language servers index a codebase and hold long-lived state, so give
+      // the instance real memory. Sizes: lite/basic/standard-1..4.
+      "instance_type": "standard-2",
+      "max_instances": 3
+    }
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "LSP_CONTAINER", "class_name": "LspContainer" }]
+  },
+  "exports": {
+    "LspContainer": { "type": "durable-object", "storage": "sqlite" }
+  }
+}

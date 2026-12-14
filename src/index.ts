@@ -27,6 +27,7 @@
 // McpServer provides a simpler API with registerTool() instead of manual setRequestHandler() calls
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import type { ConnectionManager } from './types.js';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -106,6 +107,7 @@ import { serializeToolResult } from './utils/json.js';
 import type { LSPError } from './types.js';
 import type { CallToolRequest } from '@modelcontextprotocol/sdk/types.js';
 import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 
 // Read version from package.json at runtime so it never drifts.
 const pkg = createRequire(import.meta.url)('../package.json') as { version: string };
@@ -868,32 +870,40 @@ const toolHandlers: Record<string, { schema: unknown; handler: ToolHandler }> = 
 };
 
 // ============================================================================
-// Main
+// Server Factory
 // ============================================================================
 
-async function main() {
-  // Load configuration
+interface SharedContext {
+  config: Awaited<ReturnType<typeof loadConfig>>;
+  connectionManager: ConnectionManager;
+}
+
+let sharedContext: SharedContext | null = null;
+
+/**
+ * Lazily create the shared managers. Language-server processes and their
+ * indexes are process-global, so every MCP session must reuse the same
+ * connection manager rather than spawning a fresh set per transport.
+ */
+async function getSharedContext(): Promise<SharedContext> {
+  if (sharedContext) return sharedContext;
   const config = await loadConfig();
   setLogLevel(config.logLevel);
-
-  log('info', 'Starting LSP-MCP server...');
-
-  // Create managers. The diagnostics cache must exist before the connection
-  // manager so the manager can wire each LSP client's publishDiagnostics
-  // notifications into it.
   const diagnosticsCache = createDiagnosticsCache();
   const connectionManager = createConnectionManager(config, diagnosticsCache);
   const documentManager = createDocumentManager();
+  setToolContext({ connectionManager, documentManager, diagnosticsCache, config });
+  sharedContext = { config, connectionManager };
+  return sharedContext;
+}
 
-  // Set tool context
-  setToolContext({
-    connectionManager,
-    documentManager,
-    diagnosticsCache,
-    config,
-  });
-
-  // Create MCP server
+/**
+ * Build an MCP Server bound to the shared tool context. The MCP SDK allows a
+ * Server instance to be connected to a single transport, so HTTP sessions each
+ * get their own Server while sharing the underlying language-server processes.
+ */
+export async function buildServer(): Promise<Server> {
+  const { config } = await getSharedContext();
   const server = new Server(
     {
       name: 'lsp-mcp-server',
@@ -1035,6 +1045,29 @@ async function main() {
     }
   });
 
+  return server;
+}
+
+/**
+ * Build a server plus its connection manager for the stdio entry point, which
+ * owns the single process and should clean up language servers on exit.
+ */
+export async function createServer(): Promise<{
+  server: Server;
+  connectionManager: ConnectionManager;
+}> {
+  const server = await buildServer();
+  const { connectionManager } = await getSharedContext();
+  return { server, connectionManager };
+}
+
+// ============================================================================
+// Main (stdio)
+// ============================================================================
+
+async function main() {
+  const { server, connectionManager } = await createServer();
+
   // Handle shutdown
   const shutdown = async () => {
     log('info', 'Shutting down...');
@@ -1052,7 +1085,13 @@ async function main() {
   log('info', 'LSP-MCP server running on stdio');
 }
 
-main().catch((error) => {
-  log('error', `Fatal error: ${error}`);
-  process.exit(1);
-});
+// Only auto-start the stdio server when this module is executed directly
+// (`node dist/index.js`). Importing it (e.g. the HTTP/container entry) must not
+// launch a stdio transport.
+const invokedPath = process.argv[1] ? pathToFileURL(process.argv[1]).href : '';
+if (import.meta.url === invokedPath) {
+  main().catch((error) => {
+    log('error', `Fatal error: ${error}`);
+    process.exit(1);
+  });
+}
